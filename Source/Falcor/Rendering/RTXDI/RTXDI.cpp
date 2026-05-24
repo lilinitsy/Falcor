@@ -32,6 +32,8 @@
 #include "Utils/Math/Common.h"
 #include "Utils/Timing/Profiler.h"
 #include <fstd/bit.h> // TODO C++20: Replace with <bit>
+#include <fstream>
+#include <iomanip>
 
 namespace Falcor
 {
@@ -67,6 +69,9 @@ namespace Falcor
         const uint32_t kMinSpatialIterations = 0;
         const uint32_t kMaxSpatialIterations = 10;
 
+        const uint32_t k_min_pointwise_log_density_kl_capture_frame_count = 1;
+        const uint32_t k_max_pointwise_log_density_kl_capture_frame_count = 1024;
+
         const uint32_t kMinMaxHistoryLength = 0;
         const uint32_t kMaxMaxHistoryLength = 50;
 
@@ -91,6 +96,10 @@ namespace Falcor
             FALCOR_THROW("RTXDI requires Shader Model 6.5 support.");
 
         mpPixelDebug = std::make_unique<PixelDebug>(mpDevice);
+
+#if FALCOR_HAS_RTXDI
+        mp_pointwise_log_density_kl_fence = mpDevice->createFence();
+#endif
 
         mUpdateFlagsConnection = mpScene->getUpdateFlagsSignal().connect([&](IScene::UpdateFlags flags) { mUpdateFlags |= flags; });
 
@@ -117,6 +126,7 @@ namespace Falcor
         validateRange(newOptions.samplingRadius, kMinSpatialRadius, kMaxSpatialRadius, "samplingRadius");
         validateRange(newOptions.spatialSampleCount, kMinSpatialSampleCount, kMaxSpatialSampleCount, "spatialSampleCount");
         validateRange(newOptions.spatialIterations, kMinSpatialIterations, kMaxSpatialIterations, "spatialIterations");
+        validateRange(newOptions.pointwise_log_density_kl_capture_frame_count, k_min_pointwise_log_density_kl_capture_frame_count, k_max_pointwise_log_density_kl_capture_frame_count, "pointwise_log_density_kl_capture_frame_count");
 
         validateRange(newOptions.maxHistoryLength, kMinMaxHistoryLength, kMaxMaxHistoryLength, "maxHistoryLength");
         validateRange(newOptions.boilingFilterStrength, 0.f, 1.f, "boilingFilterStrength");
@@ -142,6 +152,21 @@ namespace Falcor
         if (newOptions.testCandidateVisibility != mOptions.testCandidateVisibility)
         {
             mFlags.clearReservoirs = true;
+        }
+
+        if (newOptions.enable_pointwise_log_density_kl_analysis != mOptions.enable_pointwise_log_density_kl_analysis)
+        {
+            mpRTXDIContext = nullptr;
+            mFlags.recompileShaders = true;
+            m_pointwise_log_density_kl_header_written = false;
+            m_pointwise_log_density_kl_captured_frames = 0;
+            m_pointwise_log_density_kl_analysis_active = false;
+        }
+
+        if (newOptions.pointwise_log_density_kl_capture_frame_count != mOptions.pointwise_log_density_kl_capture_frame_count)
+        {
+            m_pointwise_log_density_kl_captured_frames = 0;
+            m_pointwise_log_density_kl_analysis_active = false;
         }
 #endif
 
@@ -323,6 +348,11 @@ namespace Falcor
 
         // Parameter for final shading
         var["finalShadingReservoir"] = mLastFrameReservoirID;
+        if (var.hasMember("enable_pointwise_log_density_kl_analysis"))
+        {
+            var["enable_pointwise_log_density_kl_analysis"] = m_pointwise_log_density_kl_analysis_active;
+            var["pointwise_log_density_kl_iteration"] = m_pointwise_log_density_kl_iteration;
+        }
 
         // Parameters for generally spatial sample reuse
         var["spatialSampleCount"] = mOptions.spatialSampleCount;
@@ -347,6 +377,10 @@ namespace Falcor
         var["compactLightInfo"] = mpCompactLightInfoBuffer;
         var["reservoirs"] = mpReservoirBuffer;
         var["neighborOffsets"] = mpNeighborOffsetsBuffer;
+        if (var.hasMember("pointwise_log_density_kl_records"))
+        {
+            var["pointwise_log_density_kl_records"] = m_pointwise_log_density_kl_analysis_active ? mp_pointwise_log_density_kl_buffer : mp_pointwise_log_density_kl_dummy_buffer;
+        }
         var["motionVectors"] = pMotionVectors;
 
         // PDF textures for importance sampling. Some shaders need UAVs, some SRVs
@@ -599,22 +633,112 @@ namespace Falcor
         uint32_t inputID = inputReservoirID;
         uint32_t outputID = (inputID != 1) ? 1 : 0;
 
-        auto var = mpSpatialResamplingPass->getRootVar();
-        mpPixelDebug->prepareProgram(mpSpatialResamplingPass->getProgram(), var);
+        const bool capture_pointwise_log_density_kl = mOptions.enable_pointwise_log_density_kl_analysis && m_pointwise_log_density_kl_captured_frames < mOptions.pointwise_log_density_kl_capture_frame_count;
+        m_pointwise_log_density_kl_analysis_active = capture_pointwise_log_density_kl;
+        FALCOR_ASSERT(!capture_pointwise_log_density_kl || mp_pointwise_log_density_kl_resampling_pass);
+        ref<ComputePass> p_spatial_resampling_pass = capture_pointwise_log_density_kl ? mp_pointwise_log_density_kl_resampling_pass : mpSpatialResamplingPass;
+        Falcor::ShaderVar var = p_spatial_resampling_pass->getRootVar();
+        mpPixelDebug->prepareProgram(p_spatial_resampling_pass->getProgram(), var);
 
         for (uint32_t i = 0; i < mOptions.spatialIterations; ++i)
         {
+            m_pointwise_log_density_kl_iteration = i;
             var["CB"]["gInputReservoirID"] = inputID;
             var["CB"]["gOutputReservoirID"] = outputID;
             bindShaderDataInternal(var, nullptr);
-            mpSpatialResamplingPass->execute(pRenderContext, mFrameDim.x, mFrameDim.y);
+            p_spatial_resampling_pass->execute(pRenderContext, mFrameDim.x, mFrameDim.y);
+
+            if (capture_pointwise_log_density_kl)
+            {
+                write_pointwise_log_density_kl_data(pRenderContext);
+            }
 
             // Ping pong our input and output buffers. (Generally between reservoirs 0 & 1).
             std::swap(inputID, outputID);
         }
 
+        if (capture_pointwise_log_density_kl)
+        {
+            m_pointwise_log_density_kl_captured_frames++;
+        }
+        m_pointwise_log_density_kl_analysis_active = false;
+
         // Return the ID of the last buffer written into.
         return inputID;
+    }
+
+    void RTXDI::write_pointwise_log_density_kl_data(RenderContext* p_render_context)
+    {
+        if (!m_pointwise_log_density_kl_analysis_active || !mp_pointwise_log_density_kl_buffer || !mp_pointwise_log_density_kl_staging_buffer)
+        {
+            return;
+        }
+
+        FALCOR_PROFILE(p_render_context, "write_pointwise_log_density_kl_data");
+
+        p_render_context->copyResource(mp_pointwise_log_density_kl_staging_buffer.get(), mp_pointwise_log_density_kl_buffer.get());
+        p_render_context->submit(false);
+        p_render_context->signal(mp_pointwise_log_density_kl_fence.get());
+        mp_pointwise_log_density_kl_fence->wait();
+
+        std::ios_base::openmode mode = std::ios::out;
+        if (m_pointwise_log_density_kl_header_written)
+        {
+            mode |= std::ios::app;
+        }
+
+        std::ofstream file(m_pointwise_log_density_kl_file_path, mode);
+        if (!file)
+        {
+            logWarning("RTXDI: Failed to open pointwise log-density KL analysis file '{}'.", m_pointwise_log_density_kl_file_path.string());
+            return;
+        }
+
+        if (!m_pointwise_log_density_kl_header_written)
+        {
+            file << "frame,iteration,x,y,neighbour_x,neighbour_y,replacement_count,"
+                 << "center_light,incoming_light,center_m,incoming_m,"
+                 << "pointwise_log_density_kl,incoming_current_target_pdf,incoming_neighbour_target_pdf,center_target_pdf,"
+                 << "center_luminance,incoming_current_luminance,incoming_neighbour_luminance,incoming_inv_pdf,"
+                 << "center_u,center_v,incoming_u,incoming_v\n";
+            m_pointwise_log_density_kl_header_written = true;
+        }
+
+        const PointwiseLogDensityKLRecord* records = static_cast<const PointwiseLogDensityKLRecord*>(mp_pointwise_log_density_kl_staging_buffer->map());
+        uint32_t record_count = mFrameDim.x * mFrameDim.y;
+
+        file << std::setprecision(9);
+        for (uint32_t i = 0; i < record_count; ++i)
+        {
+            const PointwiseLogDensityKLRecord& record = records[i];
+            if (record.frame_iteration_and_counts.w == 0) continue;
+
+            file << record.frame_iteration_and_counts.x << ','
+                 << record.frame_iteration_and_counts.y << ','
+                 << record.pixel_and_neighbour.x << ','
+                 << record.pixel_and_neighbour.y << ','
+                 << record.pixel_and_neighbour.z << ','
+                 << record.pixel_and_neighbour.w << ','
+                 << record.frame_iteration_and_counts.z << ','
+                 << record.light_and_m.x << ','
+                 << record.light_and_m.y << ','
+                 << record.light_and_m.z << ','
+                 << record.light_and_m.w << ','
+                 << record.metrics.x << ','
+                 << record.metrics.y << ','
+                 << record.metrics.z << ','
+                 << record.metrics.w << ','
+                 << record.light_data.x << ','
+                 << record.light_data.y << ','
+                 << record.light_data.z << ','
+                 << record.light_data.w << ','
+                 << record.sample_uv.x << ','
+                 << record.sample_uv.y << ','
+                 << record.sample_uv.z << ','
+                 << record.sample_uv.w << '\n';
+        }
+
+        mp_pointwise_log_density_kl_staging_buffer->unmap();
     }
 
     uint32_t RTXDI::temporalResampling(RenderContext* pRenderContext, const ref<Texture>& pMotionVectors,
@@ -670,32 +794,37 @@ namespace Falcor
         if (pReflector->findType("PackedSurfaceData")->getByteSize() % 16 != 0) logWarning("PackedSurfaceData struct size is not a multiple of 16B.");
 
         // Helper for creating compute passes.
-        auto createComputePass = [&](const std::string& file, const std::string& entryPoint) {
+        auto create_compute_pass = [&](const std::string& file, const std::string& entry_point, bool enable_pointwise_log_density_kl_analysis = false) {
             DefineList defines;
             mpScene->getShaderDefines(defines);
             defines.add("RTXDI_INSTALLED", "1");
+            if (enable_pointwise_log_density_kl_analysis)
+            {
+                defines.add("RTXDI_ENABLE_POINTWISE_LOG_DENSITY_KL_ANALYSIS", "1");
+            }
 
             ProgramDesc desc;
             mpScene->getShaderModules(desc.shaderModules);
             desc.addShaderLibrary(file);
-            desc.csEntry(entryPoint);
+            desc.csEntry(entry_point);
             mpScene->getTypeConformances(desc.typeConformances);
-            ref<ComputePass> pPass = ComputePass::create(mpDevice, desc, defines);
-            return pPass;
+            ref<ComputePass> p_pass = ComputePass::create(mpDevice, desc, defines);
+            return p_pass;
         };
 
         // Load compute passes for setting up RTXDI light information.
-        mpUpdateLightsPass = createComputePass(kLightUpdaterShaderFile, "main");
-        mpUpdateEnvLightPass = createComputePass(kEnvLightUpdaterShaderFile, "main");
+        mpUpdateLightsPass = create_compute_pass(kLightUpdaterShaderFile, "main");
+        mpUpdateEnvLightPass = create_compute_pass(kEnvLightUpdaterShaderFile, "main");
 
         // Load compute passes for RTXDI sampling and resampling.
-        mpPresampleLocalLightsPass = createComputePass(kRTXDIShadersFile, "presampleLocalLights");
-        mpPresampleEnvLightPass = createComputePass(kRTXDIShadersFile, "presampleEnvLight");
-        mpGenerateCandidatesPass = createComputePass(kRTXDIShadersFile, "generateCandidates");
-        mpTestCandidateVisibilityPass = createComputePass(kRTXDIShadersFile, "testCandidateVisibility");
-        mpSpatialResamplingPass = createComputePass(kRTXDIShadersFile, "spatialResampling");
-        mpTemporalResamplingPass = createComputePass(kRTXDIShadersFile, "temporalResampling");
-        mpSpatiotemporalResamplingPass = createComputePass(kRTXDIShadersFile, "spatiotemporalResampling");
+        mpPresampleLocalLightsPass = create_compute_pass(kRTXDIShadersFile, "presampleLocalLights");
+        mpPresampleEnvLightPass = create_compute_pass(kRTXDIShadersFile, "presampleEnvLight");
+        mpGenerateCandidatesPass = create_compute_pass(kRTXDIShadersFile, "generateCandidates");
+        mpTestCandidateVisibilityPass = create_compute_pass(kRTXDIShadersFile, "testCandidateVisibility");
+        mpSpatialResamplingPass = create_compute_pass(kRTXDIShadersFile, "spatialResampling");
+        mp_pointwise_log_density_kl_resampling_pass = mOptions.enable_pointwise_log_density_kl_analysis ? create_compute_pass(kRTXDIShadersFile, "spatialResampling", true) : nullptr;
+        mpTemporalResamplingPass = create_compute_pass(kRTXDIShadersFile, "temporalResampling");
+        mpSpatiotemporalResamplingPass = create_compute_pass(kRTXDIShadersFile, "spatiotemporalResampling");
 
         mFlags.recompileShaders = false;
     }
@@ -734,28 +863,62 @@ namespace Falcor
 
         // Allocate buffer for compact light info used to improve coherence for presampled light tiles.
         {
-            uint32_t elementCount = lightTileSampleCount * 2;
-            if (!mpCompactLightInfoBuffer || mpCompactLightInfoBuffer->getElementCount() < elementCount)
+            uint32_t element_count = lightTileSampleCount * 2;
+            if (!mpCompactLightInfoBuffer || mpCompactLightInfoBuffer->getElementCount() < element_count)
             {
-                mpCompactLightInfoBuffer = mpDevice->createStructuredBuffer(mpReflectTypes->getRootVar()["lightInfo"], elementCount);
+                mpCompactLightInfoBuffer = mpDevice->createStructuredBuffer(mpReflectTypes->getRootVar()["lightInfo"], element_count);
             }
         }
 
         // Allocate buffer for light reservoirs. There are multiple reservoirs (specified by kMaxReservoirs) concatenated together.
         {
-            uint32_t elementCount = mpRTXDIContext->GetReservoirBufferElementCount() * kMaxReservoirs;
-            if (!mpReservoirBuffer || mpReservoirBuffer->getElementCount() < elementCount)
+            uint32_t element_count = mpRTXDIContext->GetReservoirBufferElementCount() * kMaxReservoirs;
+            if (!mpReservoirBuffer || mpReservoirBuffer->getElementCount() < element_count)
             {
-                mpReservoirBuffer = mpDevice->createStructuredBuffer(mpReflectTypes->getRootVar()["reservoirs"], elementCount);
+                mpReservoirBuffer = mpDevice->createStructuredBuffer(mpReflectTypes->getRootVar()["reservoirs"], element_count);
             }
         }
 
         // Allocate buffer for surface data for current and previous frames.
         {
-            uint32_t elementCount = 2 * mFrameDim.x * mFrameDim.y;
-            if (!mpSurfaceDataBuffer || mpSurfaceDataBuffer->getElementCount() < elementCount)
+            uint32_t element_count = 2 * mFrameDim.x * mFrameDim.y;
+            if (!mpSurfaceDataBuffer || mpSurfaceDataBuffer->getElementCount() < element_count)
             {
-                mpSurfaceDataBuffer = mpDevice->createStructuredBuffer(mpReflectTypes->getRootVar()["surfaceData"], elementCount);
+                mpSurfaceDataBuffer = mpDevice->createStructuredBuffer(mpReflectTypes->getRootVar()["surfaceData"], element_count);
+            }
+        }
+
+        // Allocate buffers for pointwise log-density KL analysis. The dummy buffer keeps the shader binding valid when analysis is disabled.
+        if (!mp_pointwise_log_density_kl_dummy_buffer)
+        {
+            mp_pointwise_log_density_kl_dummy_buffer = mpDevice->createStructuredBuffer(
+                sizeof(PointwiseLogDensityKLRecord),
+                1,
+                ResourceBindFlags::ShaderResource | ResourceBindFlags::UnorderedAccess,
+                MemoryType::DeviceLocal,
+                nullptr,
+                false);
+        }
+
+        if (mOptions.enable_pointwise_log_density_kl_analysis)
+        {
+            uint32_t element_count = std::max(1u, mFrameDim.x * mFrameDim.y);
+            if (!mp_pointwise_log_density_kl_buffer || mp_pointwise_log_density_kl_buffer->getElementCount() < element_count)
+            {
+                mp_pointwise_log_density_kl_buffer = mpDevice->createStructuredBuffer(
+                    sizeof(PointwiseLogDensityKLRecord),
+                    element_count,
+                    ResourceBindFlags::ShaderResource | ResourceBindFlags::UnorderedAccess,
+                    MemoryType::DeviceLocal,
+                    nullptr,
+                    false);
+                mp_pointwise_log_density_kl_staging_buffer = mpDevice->createStructuredBuffer(
+                    sizeof(PointwiseLogDensityKLRecord),
+                    element_count,
+                    ResourceBindFlags::None,
+                    MemoryType::ReadBack,
+                    nullptr,
+                    false);
             }
         }
 
@@ -900,6 +1063,32 @@ namespace Falcor
                 {
                     changed |= group.var("Iterations", options.spatialIterations, kMinSpatialIterations, kMaxSpatialIterations);
                     group.tooltip("Number of spatial resampling passes.");
+                }
+            }
+
+            if (auto group = widget.group("Pointwise log-density KL analysis", false))
+            {
+                changed |= group.checkbox("Enable CSV output", options.enable_pointwise_log_density_kl_analysis);
+                group.tooltip("Writes one CSV row per pixel/iteration when a spatial neighbour replaces the current reservoir sample.");
+                changed |= group.var(
+                    "Capture frames",
+                    options.pointwise_log_density_kl_capture_frame_count,
+                    k_min_pointwise_log_density_kl_capture_frame_count,
+                    k_max_pointwise_log_density_kl_capture_frame_count);
+                group.tooltip("Number of frames to capture before pointwise log-density KL analysis stops automatically.");
+                group.text(
+                    "Captured frames: " + std::to_string(m_pointwise_log_density_kl_captured_frames) + " / " +
+                    std::to_string(options.pointwise_log_density_kl_capture_frame_count));
+                group.text("Output: " + m_pointwise_log_density_kl_file_path.string());
+                if (group.button("Reset CSV"))
+                {
+                    m_pointwise_log_density_kl_header_written = false;
+                    m_pointwise_log_density_kl_captured_frames = 0;
+                    m_pointwise_log_density_kl_analysis_active = false;
+                }
+                if (options.biasCorrection == BiasCorrection::Pairwise)
+                {
+                    group.text("Pairwise MIS spatial analysis is not instrumented.");
                 }
             }
         }

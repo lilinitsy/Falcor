@@ -15,6 +15,7 @@ def render_graph_RTXDI():
     g.addEdge("RTXDIPass.color", "AccumulatePass.input")
     g.addEdge("AccumulatePass.output", "ToneMapper.src")
     g.markOutput("ToneMapper.dst")
+    m.resizeFrameBuffer(512, 512)
     return g
 
 RTXDI = render_graph_RTXDI()

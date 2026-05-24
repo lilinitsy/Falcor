@@ -38,10 +38,28 @@ import Scene.RaytracingInline;
 #define RTXDI_INSTALLED 0
 #endif
 
+#ifndef RTXDI_ENABLE_POINTWISE_LOG_DENSITY_KL_ANALYSIS
+#define RTXDI_ENABLE_POINTWISE_LOG_DENSITY_KL_ANALYSIS 0
+#endif
+
 #if RTXDI_INSTALLED
 
 // Thread groups size for launches. Not user controllable, due to internal RTXDI restrictions
 static const uint kRTXDIGroupSize = 16;
+
+#if RTXDI_ENABLE_POINTWISE_LOG_DENSITY_KL_ANALYSIS
+/** Per-pixel analysis record for spatial reuse replacements.
+*/
+struct RTXDI_PointwiseLogDensityKLRecord
+{
+    uint4 pixel_and_neighbour;         ///< pixel.xy, replacement neighbour.xy.
+    uint4 frame_iteration_and_counts;  ///< frame index, spatial iteration, replacement count, valid flag.
+    uint4 light_and_m;                 ///< center light index, incoming light index, center M, incoming M.
+    float4 metrics;                    ///< Pointwise log-density KL, incoming current PDF, incoming neighbour PDF, center PDF.
+    float4 light_data;                 ///< center luminance, incoming current luminance, incoming neighbour luminance, incoming invPdf.
+    float4 sample_uv;                  ///< center UV, incoming UV.
+};
+#endif
 
 /** Global data structure used to hold parameters and resources for RTXDI.
 */
@@ -90,6 +108,10 @@ struct RTXDI
 
     // Parameters only valid during shading (i.e., after calling RTXDI::update() in your C++ code).
     uint    finalShadingReservoir;                      ///< Reservoir where the final samples are stored (needed to extract them for the user).
+#if RTXDI_ENABLE_POINTWISE_LOG_DENSITY_KL_ANALYSIS
+    bool    enable_pointwise_log_density_kl_analysis;                 ///< Enable spatial reuse pointwise log-density KL analysis output.
+    uint    pointwise_log_density_kl_iteration;                       ///< Spatial resampling iteration currently being executed.
+#endif
 
     // Texture and buffer resources used in the RTXDI bridge.
     StructuredBuffer<PackedPolymorphicLight> lightInfo;             ///< Buffer storing information about all the lights in the scene.
@@ -98,6 +120,9 @@ struct RTXDI
     RWStructuredBuffer<PackedSurfaceData> surfaceData;              ///< Buffer storing the surface data for the current and previous frames.
     Buffer<float2> neighborOffsets;                                 ///< Buffer storing a poisson(-ish) distribution of offsets for sampling randomized neighbors.
     RWStructuredBuffer<RTXDI_PackedReservoir> reservoirs;           ///< Buffer storing reservoirs.
+#if RTXDI_ENABLE_POINTWISE_LOG_DENSITY_KL_ANALYSIS
+    RWStructuredBuffer<RTXDI_PointwiseLogDensityKLRecord> pointwise_log_density_kl_records;   ///< Per-pixel spatial reuse pointwise log-density KL analysis records.
+#endif
     Texture2D<float2> motionVectors;                                ///< Texture storing screen-space motion vectors.
 
     Texture2D localLightPdfTexture;                     ///< PDF texture for sampling local lights (emissive triangles, local analytical lights).
@@ -322,11 +347,253 @@ extension RTXDI
             gRTXDI.params);
     }
 
+#if RTXDI_ENABLE_POINTWISE_LOG_DENSITY_KL_ANALYSIS
+    /** Pointwise log-density KL value for the incoming neighbour sample x:
+        log(p_current(x) / q_neighbour(x)).
+    */
+    float calculate_pointwise_log_density_kl(float p_current_x_incoming, float q_neighbour_x_incoming)
+    {
+        const float epsilon = 1e-20f;
+        return log((p_current_x_incoming + epsilon) / (q_neighbour_x_incoming + epsilon));
+    }
+
+    void clear_pointwise_log_density_kl_record(uint2 pixel_position)
+    {
+        if (!gRTXDI.enable_pointwise_log_density_kl_analysis || any(pixel_position >= gRTXDI.frameDim))
+        {
+            return;
+        }
+
+        uint record_index = pixel_position.x + pixel_position.y * gRTXDI.frameDim.x;
+        RTXDI_PointwiseLogDensityKLRecord record = {};
+        gRTXDI.pointwise_log_density_kl_records[record_index] = record;
+    }
+
+    void store_pointwise_log_density_kl_record(
+        uint2 pixel_position,
+        int2 neighbour_position,
+        uint replacement_count,
+        RTXDI_Reservoir center_sample,
+        RTXDI_Reservoir incoming_sample,
+        RAB_LightSample center_light_sample,
+        RAB_LightSample incoming_light_sample_at_current,
+        RAB_LightSample incoming_light_sample_at_neighbour,
+        float center_target_pdf,
+        float incoming_target_pdf_at_current,
+        float incoming_target_pdf_at_neighbour)
+    {
+        if (!gRTXDI.enable_pointwise_log_density_kl_analysis || replacement_count == 0 || any(pixel_position >= gRTXDI.frameDim))
+        {
+            return;
+        }
+
+        float pointwise_log_density_kl = calculate_pointwise_log_density_kl(incoming_target_pdf_at_current, incoming_target_pdf_at_neighbour);
+        float2 center_uv = RTXDI_GetReservoirSampleUV(center_sample);
+        float2 incoming_uv = RTXDI_GetReservoirSampleUV(incoming_sample);
+
+        RTXDI_PointwiseLogDensityKLRecord record;
+        record.pixel_and_neighbour = uint4(pixel_position.x, pixel_position.y, uint(neighbour_position.x), uint(neighbour_position.y));
+        record.frame_iteration_and_counts = uint4(gRTXDI.frameIndex, gRTXDI.pointwise_log_density_kl_iteration, replacement_count, 1);
+        record.light_and_m = uint4(RTXDI_GetReservoirLightIndex(center_sample), RTXDI_GetReservoirLightIndex(incoming_sample), uint(center_sample.M), uint(incoming_sample.M));
+        record.metrics = float4(pointwise_log_density_kl, incoming_target_pdf_at_current, incoming_target_pdf_at_neighbour, center_target_pdf);
+        record.light_data = float4(luminance(center_light_sample.Li), luminance(incoming_light_sample_at_current.Li), luminance(incoming_light_sample_at_neighbour.Li), RTXDI_GetReservoirInvPdf(incoming_sample));
+        record.sample_uv = float4(center_uv.x, center_uv.y, incoming_uv.x, incoming_uv.y);
+
+        uint record_index = pixel_position.x + pixel_position.y * gRTXDI.frameDim.x;
+        gRTXDI.pointwise_log_density_kl_records[record_index] = record;
+    }
+
+    RTXDI_Reservoir spatial_resampling_with_pointwise_log_density_kl_analysis(
+        uint2 pixel_position,
+        RAB_Surface center_surface,
+        RTXDI_Reservoir center_sample,
+        RAB_RandomSamplerState rng,
+        RTXDI_SpatialResamplingParameters sparams,
+        RTXDI_ResamplingRuntimeParameters params,
+        inout RAB_LightSample selected_light_sample)
+    {
+        if (sparams.biasCorrectionMode == RTXDI_BIAS_CORRECTION_PAIRWISE)
+        {
+            return RTXDI_SpatialResampling(pixel_position, center_surface, center_sample, rng, sparams, params, selected_light_sample);
+        }
+
+        RTXDI_Reservoir state = RTXDI_EmptyReservoir();
+        int selected = -1;
+        RAB_LightInfo selected_light = RAB_EmptyLightInfo();
+        RAB_LightSample center_light_sample = RAB_EmptyLightSample();
+
+        float center_target_pdf = 0.0f;
+        if (RTXDI_IsValidReservoir(center_sample))
+        {
+            selected_light = RAB_LoadLightInfo(RTXDI_GetReservoirLightIndex(center_sample), false);
+            center_light_sample = RAB_SamplePolymorphicLight(selected_light, center_surface, RTXDI_GetReservoirSampleUV(center_sample));
+            center_target_pdf = RAB_GetLightSampleTargetPdfForSurface(center_light_sample, center_surface);
+        }
+
+        RTXDI_CombineReservoirs(state, center_sample, 0.5f, center_sample.targetPdf);
+
+        uint start_idx = uint(RAB_GetNextRandom(rng) * params.neighborOffsetMask);
+        uint num_spatial_samples = sparams.numSamples;
+        if (center_sample.M < sparams.targetHistoryLength)
+        {
+            num_spatial_samples = max(sparams.numDisocclusionBoostSamples, num_spatial_samples);
+        }
+        num_spatial_samples = min(num_spatial_samples, 32);
+
+        uint cached_result = 0;
+        uint replacement_count = 0;
+        int2 selected_neighbour_position = int2(-1, -1);
+        RTXDI_Reservoir selected_incoming_sample = RTXDI_EmptyReservoir();
+        RAB_LightSample selected_incoming_light_sample_at_current = RAB_EmptyLightSample();
+        RAB_LightSample selected_incoming_light_sample_at_neighbour = RAB_EmptyLightSample();
+        float selected_incoming_target_pdf_at_current = 0.f;
+        float selected_incoming_target_pdf_at_neighbour = 0.f;
+
+        for (uint i = 0; i < num_spatial_samples; ++i)
+        {
+            uint sample_idx = (start_idx + i) & params.neighborOffsetMask;
+            int2 spatial_offset = int2(float2(RTXDI_NEIGHBOR_OFFSETS_BUFFER[sample_idx].xy) * sparams.samplingRadius);
+            int2 idx = int2(pixel_position) + spatial_offset;
+
+            if (!RTXDI_IsActiveCheckerboardPixel(idx, false, params))
+            {
+                idx.x += (idx.y & 1) != 0 ? 1 : -1;
+            }
+
+            RAB_Surface neighbour_surface = RAB_GetGBufferSurface(idx, false);
+
+            if (!RAB_IsSurfaceValid(neighbour_surface))
+            {
+                continue;
+            }
+
+            if (!RTXDI_IsValidNeighbor(RAB_GetSurfaceNormal(center_surface), RAB_GetSurfaceNormal(neighbour_surface),
+                                       RAB_GetSurfaceLinearDepth(center_surface), RAB_GetSurfaceLinearDepth(neighbour_surface),
+                sparams.normalThreshold, sparams.depthThreshold))
+            {
+                continue;
+            }
+
+            if (!RAB_AreMaterialsSimilar(center_surface, neighbour_surface))
+            {
+                continue;
+            }
+
+            uint2 neighbour_reservoir_pos = RTXDI_PixelPosToReservoir(idx, params);
+            RTXDI_Reservoir neighbour_sample = RTXDI_LoadReservoir(params, neighbour_reservoir_pos, sparams.sourceBufferIndex);
+            neighbour_sample.spatialDistance += spatial_offset;
+
+            cached_result |= (1u << uint(i));
+
+            RAB_LightInfo candidate_light = RAB_EmptyLightInfo();
+            float neighbour_weight = 0.0f;
+            RAB_LightSample candidate_light_sample_at_current = RAB_EmptyLightSample();
+            RAB_LightSample candidate_light_sample_at_neighbour = RAB_EmptyLightSample();
+            float candidate_target_pdf_at_neighbour = 0.0f;
+            if (RTXDI_IsValidReservoir(neighbour_sample))
+            {
+                candidate_light = RAB_LoadLightInfo(RTXDI_GetReservoirLightIndex(neighbour_sample), false);
+                float2 candidate_uv = RTXDI_GetReservoirSampleUV(neighbour_sample);
+                candidate_light_sample_at_current = RAB_SamplePolymorphicLight(candidate_light, center_surface, candidate_uv);
+                candidate_light_sample_at_neighbour = RAB_SamplePolymorphicLight(candidate_light, neighbour_surface, candidate_uv);
+                neighbour_weight = RAB_GetLightSampleTargetPdfForSurface(candidate_light_sample_at_current, center_surface);
+                candidate_target_pdf_at_neighbour = RAB_GetLightSampleTargetPdfForSurface(candidate_light_sample_at_neighbour, neighbour_surface);
+            }
+
+            if (RTXDI_CombineReservoirs(state, neighbour_sample, RAB_GetNextRandom(rng), neighbour_weight))
+            {
+                selected = int(i);
+                selected_light = candidate_light;
+                selected_light_sample = candidate_light_sample_at_current;
+                selected_neighbour_position = idx;
+                selected_incoming_sample = neighbour_sample;
+                selected_incoming_light_sample_at_current = candidate_light_sample_at_current;
+                selected_incoming_light_sample_at_neighbour = candidate_light_sample_at_neighbour;
+                selected_incoming_target_pdf_at_current = neighbour_weight;
+                selected_incoming_target_pdf_at_neighbour = candidate_target_pdf_at_neighbour;
+                replacement_count++;
+            }
+        }
+
+        if (RTXDI_IsValidReservoir(state))
+        {
+#if RTXDI_ALLOWED_BIAS_CORRECTION >= RTXDI_BIAS_CORRECTION_BASIC
+            if (sparams.biasCorrectionMode >= RTXDI_BIAS_CORRECTION_BASIC)
+            {
+                float pi = state.targetPdf;
+                float pi_sum = state.targetPdf * center_sample.M;
+
+                for (uint i = 0; i < num_spatial_samples; ++i)
+                {
+                    if ((cached_result & (1u << uint(i))) == 0)
+                    {
+                        continue;
+                    }
+
+                    uint sample_idx = (start_idx + i) & params.neighborOffsetMask;
+                    int2 idx = int2(pixel_position) + int2(float2(RTXDI_NEIGHBOR_OFFSETS_BUFFER[sample_idx].xy) * sparams.samplingRadius);
+
+                    if (!RTXDI_IsActiveCheckerboardPixel(idx, false, params))
+                    {
+                        idx.x += (idx.y & 1) != 0 ? 1 : -1;
+                    }
+
+                    RAB_Surface neighbour_surface = RAB_GetGBufferSurface(idx, false);
+                    const RAB_LightSample selected_sample_at_neighbour = RAB_SamplePolymorphicLight(selected_light, neighbour_surface, RTXDI_GetReservoirSampleUV(state));
+                    float ps = RAB_GetLightSampleTargetPdfForSurface(selected_sample_at_neighbour, neighbour_surface);
+
+#if RTXDI_ALLOWED_BIAS_CORRECTION >= RTXDI_BIAS_CORRECTION_RAY_TRACED
+                    if (sparams.biasCorrectionMode == RTXDI_BIAS_CORRECTION_RAY_TRACED && ps > 0)
+                    {
+                        if (!RAB_GetConservativeVisibility(neighbour_surface, selected_sample_at_neighbour))
+                        {
+                            ps = 0;
+                        }
+                    }
+#endif
+
+                    uint2 neighbour_reservoir_pos = RTXDI_PixelPosToReservoir(idx, params);
+                    RTXDI_Reservoir neighbour_sample = RTXDI_LoadReservoir(params, neighbour_reservoir_pos, sparams.sourceBufferIndex);
+
+                    pi = selected == i ? ps : pi;
+                    pi_sum += ps * neighbour_sample.M;
+                }
+
+                RTXDI_FinalizeResampling(state, pi, pi_sum);
+            }
+            else
+#endif
+            {
+                RTXDI_FinalizeResampling(state, 1.0, state.M);
+            }
+        }
+
+        store_pointwise_log_density_kl_record(
+            pixel_position,
+            selected_neighbour_position,
+            replacement_count,
+            center_sample,
+            selected_incoming_sample,
+            center_light_sample,
+            selected_incoming_light_sample_at_current,
+            selected_incoming_light_sample_at_neighbour,
+            center_target_pdf,
+            selected_incoming_target_pdf_at_current,
+            selected_incoming_target_pdf_at_neighbour);
+
+        return state;
+    }
+#endif
+
     /** Perform spatial resampling.
     */
     void doSpatialResampling(uint2 pixelID, uint inReservoirIndex, uint outReservoirIndex)
     {
         uint2 pixelPosition = RTXDI_ReservoirToPixelPos(pixelID, gRTXDI.params);
+
+#if RTXDI_ENABLE_POINTWISE_LOG_DENSITY_KL_ANALYSIS
+        clear_pointwise_log_density_kl_record(pixelPosition);
+#endif
 
         // Initialize random sampler.
         RAB_RandomSamplerState rng = RAB_InitRandomSampler(pixelPosition, 4);
@@ -354,8 +621,19 @@ extension RTXDI
 
             // Execute resampling.
             RAB_LightSample selectedSample = {};
+#if RTXDI_ENABLE_POINTWISE_LOG_DENSITY_KL_ANALYSIS
+            if (gRTXDI.enable_pointwise_log_density_kl_analysis)
+            {
+                reservoir = spatial_resampling_with_pointwise_log_density_kl_analysis(pixelPosition, surface, centerReservoir, rng, sparams, gRTXDI.params, selectedSample);
+            }
+            else
+            {
+                reservoir = RTXDI_SpatialResampling(pixelPosition, surface, centerReservoir, rng, sparams, gRTXDI.params, selectedSample);
+            }
+#else
             reservoir = RTXDI_SpatialResampling(pixelPosition, surface, centerReservoir,
                 rng, sparams, gRTXDI.params, selectedSample);
+#endif
         }
 
         // Store selected light sample in the output reservoir.
