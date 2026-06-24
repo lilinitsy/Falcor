@@ -32,6 +32,7 @@
 #include "Utils/Math/Common.h"
 #include "Utils/Timing/Profiler.h"
 #include <fstd/bit.h> // TODO C++20: Replace with <bit>
+#include <cmath>
 #include <fstream>
 #include <iomanip>
 
@@ -158,7 +159,6 @@ namespace Falcor
         {
             mpRTXDIContext = nullptr;
             mFlags.recompileShaders = true;
-            m_pointwise_log_density_kl_header_written = false;
             m_pointwise_log_density_kl_captured_frames = 0;
             m_pointwise_log_density_kl_analysis_active = false;
         }
@@ -351,7 +351,6 @@ namespace Falcor
         if (var.hasMember("enable_pointwise_log_density_kl_analysis"))
         {
             var["enable_pointwise_log_density_kl_analysis"] = m_pointwise_log_density_kl_analysis_active;
-            var["pointwise_log_density_kl_iteration"] = m_pointwise_log_density_kl_iteration;
         }
 
         // Parameters for generally spatial sample reuse
@@ -377,9 +376,14 @@ namespace Falcor
         var["compactLightInfo"] = mpCompactLightInfoBuffer;
         var["reservoirs"] = mpReservoirBuffer;
         var["neighborOffsets"] = mpNeighborOffsetsBuffer;
-        if (var.hasMember("pointwise_log_density_kl_records"))
+        if (var.hasMember("kl_light_histograms"))
         {
-            var["pointwise_log_density_kl_records"] = m_pointwise_log_density_kl_analysis_active ? mp_pointwise_log_density_kl_buffer : mp_pointwise_log_density_kl_dummy_buffer;
+            const bool active = m_pointwise_log_density_kl_analysis_active;
+            var["kl_num_bins"] = active ? m_kl_num_bins : 0u;
+            var["kl_mesh_light_count"] = mLights.emissiveMeshLightCount;
+            var["kl_first_local_analytic_light"] = mLights.emissiveLightCount;
+            var["kl_light_histograms"] = active ? mp_kl_histogram_buffer : mp_kl_histogram_dummy_buffer;
+            var["kl_last_replacing_neighbour"] = active ? mp_kl_neighbour_buffer : mp_kl_neighbour_dummy_buffer;
         }
         var["motionVectors"] = pMotionVectors;
 
@@ -457,6 +461,7 @@ namespace Falcor
 
         // Update other light counts.
         mLights.emissiveLightCount = mpScene->useEmissiveLights() ? mpScene->getILightCollection(pRenderContext)->getActiveLightCount(pRenderContext) : 0;
+        mLights.emissiveMeshLightCount = mpScene->useEmissiveLights() ? (uint32_t)mpScene->getILightCollection(pRenderContext)->getMeshLights().size() : 0;
         mLights.envLightPresent = mpScene->useEnvLight();
 
         uint32_t localLightCount = mLights.getLocalLightCount();
@@ -640,17 +645,25 @@ namespace Falcor
         Falcor::ShaderVar var = p_spatial_resampling_pass->getRootVar();
         mpPixelDebug->prepareProgram(p_spatial_resampling_pass->getProgram(), var);
 
+        // Clear the per-pixel light histograms and replace the last-neighbour indices
+        if (capture_pointwise_log_density_kl && m_pointwise_log_density_kl_captured_frames == 0 && mp_kl_histogram_buffer && mp_kl_neighbour_buffer)
+        {
+            pRenderContext->clearUAV(mp_kl_histogram_buffer->getUAV().get(), uint4(0));
+            pRenderContext->clearUAV(mp_kl_neighbour_buffer->getUAV().get(), uint4(0xFFFFFFFFu));
+        }
+
         for (uint32_t i = 0; i < mOptions.spatialIterations; ++i)
         {
-            m_pointwise_log_density_kl_iteration = i;
             var["CB"]["gInputReservoirID"] = inputID;
             var["CB"]["gOutputReservoirID"] = outputID;
             bindShaderDataInternal(var, nullptr);
             p_spatial_resampling_pass->execute(pRenderContext, mFrameDim.x, mFrameDim.y);
 
-            if (capture_pointwise_log_density_kl)
+            // Every iteration read-modify-writes the same histogram/neighbour buffers, so UAV barriers are needed for synchronization
+            if (capture_pointwise_log_density_kl && mp_kl_histogram_buffer)
             {
-                write_pointwise_log_density_kl_data(pRenderContext);
+                pRenderContext->uavBarrier(mp_kl_histogram_buffer.get());
+                pRenderContext->uavBarrier(mp_kl_neighbour_buffer.get());
             }
 
             // Ping pong our input and output buffers. (Generally between reservoirs 0 & 1).
@@ -660,6 +673,12 @@ namespace Falcor
         if (capture_pointwise_log_density_kl)
         {
             m_pointwise_log_density_kl_captured_frames++;
+
+            // Read the accumulated KL-divergence map back when the capture timeframe ends
+            if (m_pointwise_log_density_kl_captured_frames >= mOptions.pointwise_log_density_kl_capture_frame_count)
+            {
+                write_pointwise_log_density_kl_data(pRenderContext);
+            }
         }
         m_pointwise_log_density_kl_analysis_active = false;
 
@@ -669,76 +688,95 @@ namespace Falcor
 
     void RTXDI::write_pointwise_log_density_kl_data(RenderContext* p_render_context)
     {
-        if (!m_pointwise_log_density_kl_analysis_active || !mp_pointwise_log_density_kl_buffer || !mp_pointwise_log_density_kl_staging_buffer)
+        if (!mp_kl_histogram_buffer || !mp_kl_histogram_staging_buffer || !mp_kl_neighbour_buffer || !mp_kl_neighbour_staging_buffer || m_kl_num_bins == 0)
         {
             return;
         }
 
         FALCOR_PROFILE(p_render_context, "write_pointwise_log_density_kl_data");
 
-        p_render_context->copyResource(mp_pointwise_log_density_kl_staging_buffer.get(), mp_pointwise_log_density_kl_buffer.get());
+        p_render_context->copyResource(mp_kl_histogram_staging_buffer.get(), mp_kl_histogram_buffer.get());
+        p_render_context->copyResource(mp_kl_neighbour_staging_buffer.get(), mp_kl_neighbour_buffer.get());
         p_render_context->submit(false);
         p_render_context->signal(mp_pointwise_log_density_kl_fence.get());
         mp_pointwise_log_density_kl_fence->wait();
 
-        std::ios_base::openmode mode = std::ios::out;
-        if (m_pointwise_log_density_kl_header_written)
-        {
-            mode |= std::ios::app;
-        }
-
-        std::ofstream file(m_pointwise_log_density_kl_file_path, mode);
+        std::ofstream file(m_pointwise_log_density_kl_file_path, std::ios::out);
         if (!file)
         {
-            logWarning("RTXDI: Failed to open pointwise log-density KL analysis file '{}'.", m_pointwise_log_density_kl_file_path.string());
+            logWarning("RTXDI: Failed to open KL-divergence map file '{}'.", m_pointwise_log_density_kl_file_path.string());
             return;
         }
 
-        if (!m_pointwise_log_density_kl_header_written)
-        {
-            file << "frame,iteration,x,y,neighbour_x,neighbour_y,replacement_count,"
-                 << "center_light,incoming_light,center_m,incoming_m,"
-                 << "pointwise_log_density_kl,incoming_current_target_pdf,incoming_neighbour_target_pdf,center_target_pdf,"
-                 << "center_luminance,incoming_current_luminance,incoming_neighbour_luminance,incoming_inv_pdf,"
-                 << "center_u,center_v,incoming_u,incoming_v\n";
-            m_pointwise_log_density_kl_header_written = true;
-        }
+        /*  Per-pixel KL-divergence map. Each pixel p has an empirical light-selection distribution
+            (histogram normalized by count); q is the distribution of the neighbour that
+            last replaced p. We write D_KL(p || q) = sum_b p(b) * log(p(b)/q(b)). 
+            q is Laplace-smoothed so light bins p has visited but q has not do not produce an infinite KL.
+        */
+        file << "x,y,kl,neighbour_x,neighbour_y,count_p,count_q\n";
 
-        const PointwiseLogDensityKLRecord* records = static_cast<const PointwiseLogDensityKLRecord*>(mp_pointwise_log_density_kl_staging_buffer->map());
-        uint32_t record_count = mFrameDim.x * mFrameDim.y;
+        const uint32_t num_bins = m_kl_num_bins;
+        const uint32_t pixel_count = mFrameDim.x * mFrameDim.y;
+        const uint32_t *histograms = static_cast<const uint32_t*>(mp_kl_histogram_staging_buffer->map());
+        const uint32_t *neighbours = static_cast<const uint32_t*>(mp_kl_neighbour_staging_buffer->map());
+
+        const double alpha = 1.0; // Laplace (add-one) smoothing pseudocount applied to q.
 
         file << std::setprecision(9);
-        for (uint32_t i = 0; i < record_count; ++i)
+        for (uint32_t y = 0; y < mFrameDim.y; ++y)
         {
-            const PointwiseLogDensityKLRecord& record = records[i];
-            if (record.frame_iteration_and_counts.w == 0) continue;
+            for (uint32_t x = 0; x < mFrameDim.x; ++x)
+            {
+                const uint32_t pixel_index = x + y * mFrameDim.x;
+                const uint32_t neighbour_index = neighbours[pixel_index];
+                if (neighbour_index == 0xFFFFFFFFu || neighbour_index >= pixel_count)
+                {
+                    continue; // never replaced
+                }
 
-            file << record.frame_iteration_and_counts.x << ','
-                 << record.frame_iteration_and_counts.y << ','
-                 << record.pixel_and_neighbour.x << ','
-                 << record.pixel_and_neighbour.y << ','
-                 << record.pixel_and_neighbour.z << ','
-                 << record.pixel_and_neighbour.w << ','
-                 << record.frame_iteration_and_counts.z << ','
-                 << record.light_and_m.x << ','
-                 << record.light_and_m.y << ','
-                 << record.light_and_m.z << ','
-                 << record.light_and_m.w << ','
-                 << record.metrics.x << ','
-                 << record.metrics.y << ','
-                 << record.metrics.z << ','
-                 << record.metrics.w << ','
-                 << record.light_data.x << ','
-                 << record.light_data.y << ','
-                 << record.light_data.z << ','
-                 << record.light_data.w << ','
-                 << record.sample_uv.x << ','
-                 << record.sample_uv.y << ','
-                 << record.sample_uv.z << ','
-                 << record.sample_uv.w << '\n';
+                const uint32_t *p_hist = histograms + (size_t)pixel_index * num_bins;
+                const uint32_t *q_hist = histograms + (size_t)neighbour_index * num_bins;
+
+                uint64_t total_p = 0, total_q = 0;
+                for (uint32_t b = 0; b < num_bins; ++b)
+                {
+                    total_p += p_hist[b];
+                    total_q += q_hist[b];
+                }
+                if (total_p == 0 || total_q == 0)
+                {
+                    continue; // no samples on one side
+                }
+
+                const double inv_total_p = 1.0 / double(total_p);
+                const double q_denominator = double(total_q) + alpha * double(num_bins);
+
+                double kl = 0.0;
+                for (uint32_t b = 0; b < num_bins; ++b)
+                {
+                    if (p_hist[b] == 0)
+                    {
+                        continue; // p(b) log(p(b)/q(b)) -> 0 as p(b) -> 0
+                    }
+                    const double pb = double(p_hist[b]) * inv_total_p;
+                    const double qb = (double(q_hist[b]) + alpha) / q_denominator;
+                    kl += pb * std::log(pb / qb);
+                }
+                
+                kl = std::max(0.0, kl); // guard tiny negatives from round-off
+
+                file << x << ','
+                     << y << ','
+                     << kl << ','
+                     << (neighbour_index % mFrameDim.x) << ','
+                     << (neighbour_index / mFrameDim.x) << ','
+                     << total_p << ','
+                     << total_q << '\n';
+            }
         }
 
-        mp_pointwise_log_density_kl_staging_buffer->unmap();
+        mp_kl_histogram_staging_buffer->unmap();
+        mp_kl_neighbour_staging_buffer->unmap();
     }
 
     uint32_t RTXDI::temporalResampling(RenderContext* pRenderContext, const ref<Texture>& pMotionVectors,
@@ -888,37 +926,45 @@ namespace Falcor
             }
         }
 
-        // Allocate buffers for pointwise log-density KL analysis. The dummy buffer keeps the shader binding valid when analysis is disabled.
-        if (!mp_pointwise_log_density_kl_dummy_buffer)
+        // Allocate buffers for the KL-divergence light histograms. Dummy buffers keep the shader bindings valid when analysis is disabled.
+        if (!mp_kl_histogram_dummy_buffer)
         {
-            mp_pointwise_log_density_kl_dummy_buffer = mpDevice->createStructuredBuffer(
-                sizeof(PointwiseLogDensityKLRecord),
-                1,
-                ResourceBindFlags::ShaderResource | ResourceBindFlags::UnorderedAccess,
-                MemoryType::DeviceLocal,
-                nullptr,
-                false);
+            mp_kl_histogram_dummy_buffer = mpDevice->createStructuredBuffer(
+                sizeof(uint32_t), 1, ResourceBindFlags::ShaderResource | ResourceBindFlags::UnorderedAccess, MemoryType::DeviceLocal, nullptr, false);
+        }
+        if (!mp_kl_neighbour_dummy_buffer)
+        {
+            mp_kl_neighbour_dummy_buffer = mpDevice->createStructuredBuffer(
+                sizeof(uint32_t), 1, ResourceBindFlags::ShaderResource | ResourceBindFlags::UnorderedAccess, MemoryType::DeviceLocal, nullptr, false);
         }
 
         if (mOptions.enable_pointwise_log_density_kl_analysis)
         {
-            uint32_t element_count = std::max(1u, mFrameDim.x * mFrameDim.y);
-            if (!mp_pointwise_log_density_kl_buffer || mp_pointwise_log_density_kl_buffer->getElementCount() < element_count)
+            uint32_t pixel_count = std::max(1u, mFrameDim.x * mFrameDim.y);
+            
+            // Emitter-level binning: emissive triangles collapse to their mesh light (emitter); each analytic/env light is its own emitter, placed after the mesh-light bins.
+            // Otherwise, each emitter / emissive triangle is coutned as its own, which produces very sparse results on some scenes.
+            uint32_t emitter_bin_count = mLights.emissiveMeshLightCount + (mLights.getTotalLightCount() - mLights.emissiveLightCount);
+            uint32_t num_bins = std::max(1u, emitter_bin_count);
+            uint32_t histogram_element_count = pixel_count * num_bins;
+
+            if (!mp_kl_histogram_buffer || m_kl_num_bins != num_bins || mp_kl_histogram_buffer->getElementCount() < histogram_element_count)
             {
-                mp_pointwise_log_density_kl_buffer = mpDevice->createStructuredBuffer(
-                    sizeof(PointwiseLogDensityKLRecord),
-                    element_count,
-                    ResourceBindFlags::ShaderResource | ResourceBindFlags::UnorderedAccess,
-                    MemoryType::DeviceLocal,
-                    nullptr,
-                    false);
-                mp_pointwise_log_density_kl_staging_buffer = mpDevice->createStructuredBuffer(
-                    sizeof(PointwiseLogDensityKLRecord),
-                    element_count,
-                    ResourceBindFlags::None,
-                    MemoryType::ReadBack,
-                    nullptr,
-                    false);
+                m_kl_num_bins = num_bins;
+
+                const double histogram_mib = double(histogram_element_count) * sizeof(uint32_t) / (1024.0 * 1024.0);
+                if (histogram_mib > 1024.0)
+                {
+                    logWarning("RTXDI: KL histogram buffer is {:.1f} MiB ({} pixels x {} emitter bins). Lower the resolution if this is too large.", histogram_mib, pixel_count, num_bins);
+                }
+
+                mp_kl_histogram_buffer = mpDevice->createStructuredBuffer(sizeof(uint32_t), histogram_element_count, ResourceBindFlags::ShaderResource | ResourceBindFlags::UnorderedAccess, MemoryType::DeviceLocal, nullptr, false);
+                mp_kl_histogram_staging_buffer = mpDevice->createStructuredBuffer(sizeof(uint32_t), histogram_element_count, ResourceBindFlags::None, MemoryType::ReadBack, nullptr, false);
+                mp_kl_neighbour_buffer = mpDevice->createStructuredBuffer(sizeof(uint32_t), pixel_count, ResourceBindFlags::ShaderResource | ResourceBindFlags::UnorderedAccess, MemoryType::DeviceLocal, nullptr, false);
+                mp_kl_neighbour_staging_buffer = mpDevice->createStructuredBuffer(sizeof(uint32_t), pixel_count, ResourceBindFlags::None, MemoryType::ReadBack, nullptr, false);
+
+                // Re-allocating invalidates any in-progress capture; restart it cleanly.
+                m_pointwise_log_density_kl_captured_frames = 0;
             }
         }
 
@@ -1066,23 +1112,25 @@ namespace Falcor
                 }
             }
 
-            if (auto group = widget.group("Pointwise log-density KL analysis", false))
+            if (auto group = widget.group("Spatial-reuse KL-divergence map", false))
             {
                 changed |= group.checkbox("Enable CSV output", options.enable_pointwise_log_density_kl_analysis);
-                group.tooltip("Writes one CSV row per pixel/iteration when a spatial neighbour replaces the current reservoir sample.");
+                group.tooltip(
+                    "Builds a per-pixel empirical emitter-selection histogram (one bin per light fixture) over "
+                    "the capture window, then writes D_KL(p || q) per pixel where p is the pixel's distribution "
+                    "and q is the neighbour that last replaced its reservoir. CSV is written when capture completes.");
                 changed |= group.var(
                     "Capture frames",
                     options.pointwise_log_density_kl_capture_frame_count,
                     k_min_pointwise_log_density_kl_capture_frame_count,
                     k_max_pointwise_log_density_kl_capture_frame_count);
-                group.tooltip("Number of frames to capture before pointwise log-density KL analysis stops automatically.");
+                group.tooltip("Number of frames to accumulate before the KL-divergence map is read back and written.");
                 group.text(
                     "Captured frames: " + std::to_string(m_pointwise_log_density_kl_captured_frames) + " / " +
                     std::to_string(options.pointwise_log_density_kl_capture_frame_count));
                 group.text("Output: " + m_pointwise_log_density_kl_file_path.string());
-                if (group.button("Reset CSV"))
+                if (group.button("Reset capture"))
                 {
-                    m_pointwise_log_density_kl_header_written = false;
                     m_pointwise_log_density_kl_captured_frames = 0;
                     m_pointwise_log_density_kl_analysis_active = false;
                 }

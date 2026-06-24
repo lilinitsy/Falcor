@@ -47,20 +47,6 @@ import Scene.RaytracingInline;
 // Thread groups size for launches. Not user controllable, due to internal RTXDI restrictions
 static const uint kRTXDIGroupSize = 16;
 
-#if RTXDI_ENABLE_POINTWISE_LOG_DENSITY_KL_ANALYSIS
-/** Per-pixel analysis record for spatial reuse replacements.
-*/
-struct RTXDI_PointwiseLogDensityKLRecord
-{
-    uint4 pixel_and_neighbour;         ///< pixel.xy, replacement neighbour.xy.
-    uint4 frame_iteration_and_counts;  ///< frame index, spatial iteration, replacement count, valid flag.
-    uint4 light_and_m;                 ///< center light index, incoming light index, center M, incoming M.
-    float4 metrics;                    ///< Pointwise log-density KL, incoming current PDF, incoming neighbour PDF, center PDF.
-    float4 light_data;                 ///< center luminance, incoming current luminance, incoming neighbour luminance, incoming invPdf.
-    float4 sample_uv;                  ///< center UV, incoming UV.
-};
-#endif
-
 /** Global data structure used to hold parameters and resources for RTXDI.
 */
 struct RTXDI
@@ -109,8 +95,10 @@ struct RTXDI
     // Parameters only valid during shading (i.e., after calling RTXDI::update() in your C++ code).
     uint    finalShadingReservoir;                      ///< Reservoir where the final samples are stored (needed to extract them for the user).
 #if RTXDI_ENABLE_POINTWISE_LOG_DENSITY_KL_ANALYSIS
-    bool    enable_pointwise_log_density_kl_analysis;                 ///< Enable spatial reuse pointwise log-density KL analysis output.
-    uint    pointwise_log_density_kl_iteration;                       ///< Spatial resampling iteration currently being executed.
+    bool enable_pointwise_log_density_kl_analysis;
+    uint kl_num_bins;                                   ///< Histogram bin count = number of emitters (mesh lights + analytic + env).
+    uint kl_mesh_light_count;                           ///< Number of emissive mesh lights (emitters); also the bin offset for analytic/env lights.
+    uint kl_first_local_analytic_light;                 ///< RTXDI light index where analytic lights begin (= emissive triangle light count).
 #endif
 
     // Texture and buffer resources used in the RTXDI bridge.
@@ -121,7 +109,8 @@ struct RTXDI
     Buffer<float2> neighborOffsets;                                 ///< Buffer storing a poisson(-ish) distribution of offsets for sampling randomized neighbors.
     RWStructuredBuffer<RTXDI_PackedReservoir> reservoirs;           ///< Buffer storing reservoirs.
 #if RTXDI_ENABLE_POINTWISE_LOG_DENSITY_KL_ANALYSIS
-    RWStructuredBuffer<RTXDI_PointwiseLogDensityKLRecord> pointwise_log_density_kl_records;   ///< Per-pixel spatial reuse pointwise log-density KL analysis records.
+    RWStructuredBuffer<uint> kl_light_histograms;          ///< Per-pixel light-selection histograms (pixelCount * kl_num_bins) accumulated over the capture window.
+    RWStructuredBuffer<uint> kl_last_replacing_neighbour;  ///< Per-pixel flattened index of the neighbour that last replaced the reservoir (0xFFFFFFFF = none).
 #endif
     Texture2D<float2> motionVectors;                                ///< Texture storing screen-space motion vectors.
 
@@ -348,61 +337,6 @@ extension RTXDI
     }
 
 #if RTXDI_ENABLE_POINTWISE_LOG_DENSITY_KL_ANALYSIS
-    /** Pointwise log-density KL value for the incoming neighbour sample x:
-        log(p_current(x) / q_neighbour(x)).
-    */
-    float calculate_pointwise_log_density_kl(float p_current_x_incoming, float q_neighbour_x_incoming)
-    {
-        const float epsilon = 1e-20f;
-        return log((p_current_x_incoming + epsilon) / (q_neighbour_x_incoming + epsilon));
-    }
-
-    void clear_pointwise_log_density_kl_record(uint2 pixel_position)
-    {
-        if (!gRTXDI.enable_pointwise_log_density_kl_analysis || any(pixel_position >= gRTXDI.frameDim))
-        {
-            return;
-        }
-
-        uint record_index = pixel_position.x + pixel_position.y * gRTXDI.frameDim.x;
-        RTXDI_PointwiseLogDensityKLRecord record = {};
-        gRTXDI.pointwise_log_density_kl_records[record_index] = record;
-    }
-
-    void store_pointwise_log_density_kl_record(
-        uint2 pixel_position,
-        int2 neighbour_position,
-        uint replacement_count,
-        RTXDI_Reservoir center_sample,
-        RTXDI_Reservoir incoming_sample,
-        RAB_LightSample center_light_sample,
-        RAB_LightSample incoming_light_sample_at_current,
-        RAB_LightSample incoming_light_sample_at_neighbour,
-        float center_target_pdf,
-        float incoming_target_pdf_at_current,
-        float incoming_target_pdf_at_neighbour)
-    {
-        if (!gRTXDI.enable_pointwise_log_density_kl_analysis || replacement_count == 0 || any(pixel_position >= gRTXDI.frameDim))
-        {
-            return;
-        }
-
-        float pointwise_log_density_kl = calculate_pointwise_log_density_kl(incoming_target_pdf_at_current, incoming_target_pdf_at_neighbour);
-        float2 center_uv = RTXDI_GetReservoirSampleUV(center_sample);
-        float2 incoming_uv = RTXDI_GetReservoirSampleUV(incoming_sample);
-
-        RTXDI_PointwiseLogDensityKLRecord record;
-        record.pixel_and_neighbour = uint4(pixel_position.x, pixel_position.y, uint(neighbour_position.x), uint(neighbour_position.y));
-        record.frame_iteration_and_counts = uint4(gRTXDI.frameIndex, gRTXDI.pointwise_log_density_kl_iteration, replacement_count, 1);
-        record.light_and_m = uint4(RTXDI_GetReservoirLightIndex(center_sample), RTXDI_GetReservoirLightIndex(incoming_sample), uint(center_sample.M), uint(incoming_sample.M));
-        record.metrics = float4(pointwise_log_density_kl, incoming_target_pdf_at_current, incoming_target_pdf_at_neighbour, center_target_pdf);
-        record.light_data = float4(luminance(center_light_sample.Li), luminance(incoming_light_sample_at_current.Li), luminance(incoming_light_sample_at_neighbour.Li), RTXDI_GetReservoirInvPdf(incoming_sample));
-        record.sample_uv = float4(center_uv.x, center_uv.y, incoming_uv.x, incoming_uv.y);
-
-        uint record_index = pixel_position.x + pixel_position.y * gRTXDI.frameDim.x;
-        gRTXDI.pointwise_log_density_kl_records[record_index] = record;
-    }
-
     RTXDI_Reservoir spatial_resampling_with_pointwise_log_density_kl_analysis(
         uint2 pixel_position,
         RAB_Surface center_surface,
@@ -417,17 +351,39 @@ extension RTXDI
             return RTXDI_SpatialResampling(pixel_position, center_surface, center_sample, rng, sparams, params, selected_light_sample);
         }
 
+        bool kl_active = gRTXDI.enable_pointwise_log_density_kl_analysis && gRTXDI.kl_num_bins > 0 && !any(pixel_position >= gRTXDI.frameDim);
+        uint kl_pixel_index = pixel_position.x + pixel_position.y * gRTXDI.frameDim.x;
+
+        // Over the capture window, the currently-held sample accumulates into the empirical distribution (p) for this pixel.
+        // Each pixel writes its own histogram bin. UAV barrier on cpu synchronizes writes.
+        if (kl_active && RTXDI_IsValidReservoir(center_sample))
+        {
+            // Collapse the per-triangle light index to its emitter (mesh light) so the histogram bins are light fixtures, not each emissive triangle.
+            uint center_light_index = RTXDI_GetReservoirLightIndex(center_sample);
+            uint emitter_bin;
+            if (center_light_index < gRTXDI.kl_first_local_analytic_light)
+            {
+                uint global_triangle = gScene.lightCollection.activeTriangles[center_light_index];
+                emitter_bin = gScene.lightCollection.getLightIdx(global_triangle);
+            }
+            else
+            {
+                emitter_bin = gRTXDI.kl_mesh_light_count + (center_light_index - gRTXDI.kl_first_local_analytic_light);
+            }
+
+            if (emitter_bin < gRTXDI.kl_num_bins)
+            {
+                gRTXDI.kl_light_histograms[kl_pixel_index * gRTXDI.kl_num_bins + emitter_bin] += 1;
+            }
+        }
+
         RTXDI_Reservoir state = RTXDI_EmptyReservoir();
         int selected = -1;
         RAB_LightInfo selected_light = RAB_EmptyLightInfo();
-        RAB_LightSample center_light_sample = RAB_EmptyLightSample();
 
-        float center_target_pdf = 0.0f;
         if (RTXDI_IsValidReservoir(center_sample))
         {
             selected_light = RAB_LoadLightInfo(RTXDI_GetReservoirLightIndex(center_sample), false);
-            center_light_sample = RAB_SamplePolymorphicLight(selected_light, center_surface, RTXDI_GetReservoirSampleUV(center_sample));
-            center_target_pdf = RAB_GetLightSampleTargetPdfForSurface(center_light_sample, center_surface);
         }
 
         RTXDI_CombineReservoirs(state, center_sample, 0.5f, center_sample.targetPdf);
@@ -441,13 +397,6 @@ extension RTXDI
         num_spatial_samples = min(num_spatial_samples, 32);
 
         uint cached_result = 0;
-        uint replacement_count = 0;
-        int2 selected_neighbour_position = int2(-1, -1);
-        RTXDI_Reservoir selected_incoming_sample = RTXDI_EmptyReservoir();
-        RAB_LightSample selected_incoming_light_sample_at_current = RAB_EmptyLightSample();
-        RAB_LightSample selected_incoming_light_sample_at_neighbour = RAB_EmptyLightSample();
-        float selected_incoming_target_pdf_at_current = 0.f;
-        float selected_incoming_target_pdf_at_neighbour = 0.f;
 
         for (uint i = 0; i < num_spatial_samples; ++i)
         {
@@ -488,16 +437,12 @@ extension RTXDI
             RAB_LightInfo candidate_light = RAB_EmptyLightInfo();
             float neighbour_weight = 0.0f;
             RAB_LightSample candidate_light_sample_at_current = RAB_EmptyLightSample();
-            RAB_LightSample candidate_light_sample_at_neighbour = RAB_EmptyLightSample();
-            float candidate_target_pdf_at_neighbour = 0.0f;
             if (RTXDI_IsValidReservoir(neighbour_sample))
             {
                 candidate_light = RAB_LoadLightInfo(RTXDI_GetReservoirLightIndex(neighbour_sample), false);
                 float2 candidate_uv = RTXDI_GetReservoirSampleUV(neighbour_sample);
                 candidate_light_sample_at_current = RAB_SamplePolymorphicLight(candidate_light, center_surface, candidate_uv);
-                candidate_light_sample_at_neighbour = RAB_SamplePolymorphicLight(candidate_light, neighbour_surface, candidate_uv);
                 neighbour_weight = RAB_GetLightSampleTargetPdfForSurface(candidate_light_sample_at_current, center_surface);
-                candidate_target_pdf_at_neighbour = RAB_GetLightSampleTargetPdfForSurface(candidate_light_sample_at_neighbour, neighbour_surface);
             }
 
             if (RTXDI_CombineReservoirs(state, neighbour_sample, RAB_GetNextRandom(rng), neighbour_weight))
@@ -505,13 +450,13 @@ extension RTXDI
                 selected = int(i);
                 selected_light = candidate_light;
                 selected_light_sample = candidate_light_sample_at_current;
-                selected_neighbour_position = idx;
-                selected_incoming_sample = neighbour_sample;
-                selected_incoming_light_sample_at_current = candidate_light_sample_at_current;
-                selected_incoming_light_sample_at_neighbour = candidate_light_sample_at_neighbour;
-                selected_incoming_target_pdf_at_current = neighbour_weight;
-                selected_incoming_target_pdf_at_neighbour = candidate_target_pdf_at_neighbour;
-                replacement_count++;
+
+                // KL: remember which neighbour pixel last replaced this pixel's reservoir. Its histogram is the distribution q in the end-of-window KL(p || q).
+                if (kl_active)
+                {
+                    int2 clamped_idx = clamp(idx, int2(0, 0), int2(gRTXDI.frameDim) - int2(1, 1));
+                    gRTXDI.kl_last_replacing_neighbour[kl_pixel_index] = uint(clamped_idx.y) * gRTXDI.frameDim.x + uint(clamped_idx.x);
+                }
             }
         }
 
@@ -568,19 +513,6 @@ extension RTXDI
             }
         }
 
-        store_pointwise_log_density_kl_record(
-            pixel_position,
-            selected_neighbour_position,
-            replacement_count,
-            center_sample,
-            selected_incoming_sample,
-            center_light_sample,
-            selected_incoming_light_sample_at_current,
-            selected_incoming_light_sample_at_neighbour,
-            center_target_pdf,
-            selected_incoming_target_pdf_at_current,
-            selected_incoming_target_pdf_at_neighbour);
-
         return state;
     }
 #endif
@@ -591,9 +523,8 @@ extension RTXDI
     {
         uint2 pixelPosition = RTXDI_ReservoirToPixelPos(pixelID, gRTXDI.params);
 
-#if RTXDI_ENABLE_POINTWISE_LOG_DENSITY_KL_ANALYSIS
-        clear_pointwise_log_density_kl_record(pixelPosition);
-#endif
+        // Note: the KL accumulator is NOT cleared here. It is cleared once on the host at the start
+        // of a capture run and accumulated across all frames/iterations of the capture window.
 
         // Initialize random sampler.
         RAB_RandomSamplerState rng = RAB_InitRandomSampler(pixelPosition, 4);

@@ -170,8 +170,8 @@ namespace Falcor
 
             bool enableVisibilityShortcut = false;      ///< Reuse visibility across frames to reduce cost; requires careful setup to avoid bias / numerical blowups.
             bool enablePermutationSampling = false;     ///< Enables permuting the pixels sampled from the previous frame (noisier but more denoiser friendly).
-            bool enable_pointwise_log_density_kl_analysis = false;       ///< Write spatial reuse pointwise log-density KL analysis records to a CSV file.
-            uint32_t pointwise_log_density_kl_capture_frame_count = 1;    ///< Number of frames to capture when pointwise log-density KL analysis is enabled.
+            bool enable_pointwise_log_density_kl_analysis = false;       ///< Accumulate the normalized spatial-reuse KL-divergence map and write it to a CSV file.
+            uint32_t pointwise_log_density_kl_capture_frame_count = 1;    ///< Number of frames to accumulate before the KL-divergence map is read back and written.
 
             // Note: Empty constructor needed for clang due to the use of the nested struct constructor in the parent constructor.
             Options() {}
@@ -310,9 +310,8 @@ namespace Falcor
         uint2       mFrameDim = { 0, 0 };                           ///< Current frame dimension in pixels.
         uint32_t    mLastFrameReservoirID = 1;                      ///< Index of the reservoir containing last frame's output (for temporal reuse).
         uint32_t    mCurrentSurfaceBufferIndex = 0;                 ///< Index of the surface buffer used for the current frame (0 or 1).
-        uint32_t    m_pointwise_log_density_kl_iteration = 0;                         ///< Current spatial resampling iteration for pointwise log-density KL analysis.
-        uint32_t    m_pointwise_log_density_kl_captured_frames = 0;                    ///< Number of frames captured for the current pointwise log-density KL run.
-        bool        m_pointwise_log_density_kl_analysis_active = false;                ///< True while the current spatial resampling frame should write pointwise log-density KL analysis data.
+        uint32_t    m_pointwise_log_density_kl_captured_frames = 0;                    ///< Number of frames accumulated for the current KL-divergence capture run.
+        bool        m_pointwise_log_density_kl_analysis_active = false;                ///< True while the current spatial resampling frame should accumulate KL-divergence data.
 
         CameraData  mPrevCameraData;                                ///< Previous frame's camera data.
 
@@ -324,6 +323,7 @@ namespace Falcor
         struct
         {
             uint32_t emissiveLightCount = 0;                        ///< Total number of local emissive lights (triangle lights).
+            uint32_t emissiveMeshLightCount = 0;                    ///< Number of emissive mesh lights (emitters), for KL emitter-level binning.
             uint32_t localAnalyticLightCount = 0;                   ///< Total number of local analytic lights (point lights).
             uint32_t infiniteAnalyticLightCount = 0;                ///< Total number of infinite analytic lights (directional and distant lights).
             bool envLightPresent = false;                           ///< True if environment light is present.
@@ -369,24 +369,17 @@ namespace Falcor
         ref<Buffer>       mpReservoirBuffer;                        ///< Buffer storing light reservoirs between kernels (and between frames)
         ref<Buffer>       mpSurfaceDataBuffer;                      ///< Buffer storing the surface data for the current and previous frames.
         ref<Buffer>       mpNeighborOffsetsBuffer;                  ///< Buffer storing a poisson(-ish) distribution of offsets for sampling randomized neighbors.
-        ref<Buffer>       mp_pointwise_log_density_kl_buffer;                        ///< Per-pixel spatial reuse pointwise log-density KL analysis records.
-        ref<Buffer>       mp_pointwise_log_density_kl_staging_buffer;                 ///< Readback buffer for spatial reuse pointwise log-density KL analysis.
-        ref<Buffer>       mp_pointwise_log_density_kl_dummy_buffer;                   ///< Dummy analysis buffer used when analysis is disabled.
-        ref<Fence>        mp_pointwise_log_density_kl_fence;                         ///< Fence for pointwise log-density KL readback.
+        ref<Buffer>       mp_kl_histogram_buffer;                    ///< Per-pixel light-selection histograms (pixelCount * m_kl_num_bins), built over the capture window.
+        ref<Buffer>       mp_kl_histogram_staging_buffer;            ///< Readback buffer for the light histograms.
+        ref<Buffer>       mp_kl_neighbour_buffer;                    ///< Per-pixel flattened index of the neighbour that last replaced the reservoir.
+        ref<Buffer>       mp_kl_neighbour_staging_buffer;            ///< Readback buffer for the last-replacing-neighbour indices.
+        ref<Buffer>       mp_kl_histogram_dummy_buffer;              ///< Dummy histogram buffer used when analysis is disabled.
+        ref<Buffer>       mp_kl_neighbour_dummy_buffer;              ///< Dummy neighbour buffer used when analysis is disabled.
+        ref<Fence>        mp_pointwise_log_density_kl_fence;         ///< Fence for the KL-divergence histogram/neighbour readback.
+        uint32_t          m_kl_num_bins = 0;                        ///< Histogram bin count (= number of emitters) used to size and index the histograms.
 
-        struct PointwiseLogDensityKLRecord
-        {
-            uint4 pixel_and_neighbour;
-            uint4 frame_iteration_and_counts;
-            uint4 light_and_m;
-            float4 metrics;
-            float4 light_data;
-            float4 sample_uv;
-        };
-
-        std::filesystem::path m_pointwise_log_density_kl_file_path = "rtxdi_pointwise_log_density_kl.csv"; ///< Pointwise log-density KL CSV output path.
-        bool m_pointwise_log_density_kl_header_written = false;                              ///< True once the CSV header has been written.
-
+        std::filesystem::path m_pointwise_log_density_kl_file_path = "rtxdi_kl_divergence_map.csv";
+        
         // Compute passes.
 
         // Passes to pipe data from Falcor into RTXDI.
