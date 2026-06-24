@@ -562,8 +562,7 @@ extension RTXDI
                 reservoir = RTXDI_SpatialResampling(pixelPosition, surface, centerReservoir, rng, sparams, gRTXDI.params, selectedSample);
             }
 #else
-            reservoir = RTXDI_SpatialResampling(pixelPosition, surface, centerReservoir,
-                rng, sparams, gRTXDI.params, selectedSample);
+            reservoir = RTXDI_SpatialResampling(pixelPosition, surface, centerReservoir, rng, sparams, gRTXDI.params, selectedSample);
 #endif
         }
 

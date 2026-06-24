@@ -720,7 +720,7 @@ namespace Falcor
         const uint32_t *histograms = static_cast<const uint32_t*>(mp_kl_histogram_staging_buffer->map());
         const uint32_t *neighbours = static_cast<const uint32_t*>(mp_kl_neighbour_staging_buffer->map());
 
-        const double alpha = 1.0; // Laplace (add-one) smoothing pseudocount applied to q.
+        const float alpha = 1.0; // Laplace (add-one) smoothing pseudocount applied to q.
 
         file << std::setprecision(9);
         for (uint32_t y = 0; y < mFrameDim.y; ++y)
@@ -748,18 +748,18 @@ namespace Falcor
                     continue; // no samples on one side
                 }
 
-                const double inv_total_p = 1.0 / double(total_p);
-                const double q_denominator = double(total_q) + alpha * double(num_bins);
+                const float inv_total_p = 1.0 / float(total_p);
+                const float q_denominator = float(total_q) + alpha * float(num_bins);
 
-                double kl = 0.0;
+                float kl = 0.0;
                 for (uint32_t b = 0; b < num_bins; ++b)
                 {
                     if (p_hist[b] == 0)
                     {
                         continue; // p(b) log(p(b)/q(b)) -> 0 as p(b) -> 0
                     }
-                    const double pb = double(p_hist[b]) * inv_total_p;
-                    const double qb = (double(q_hist[b]) + alpha) / q_denominator;
+                    const float pb = float(p_hist[b]) * inv_total_p;
+                    const float qb = (float(q_hist[b]) + alpha) / q_denominator;
                     kl += pb * std::log(pb / qb);
                 }
                 
@@ -952,7 +952,7 @@ namespace Falcor
             {
                 m_kl_num_bins = num_bins;
 
-                const double histogram_mib = double(histogram_element_count) * sizeof(uint32_t) / (1024.0 * 1024.0);
+                const float histogram_mib = float(histogram_element_count) * sizeof(uint32_t) / (1024.0 * 1024.0);
                 if (histogram_mib > 1024.0)
                 {
                     logWarning("RTXDI: KL histogram buffer is {:.1f} MiB ({} pixels x {} emitter bins). Lower the resolution if this is too large.", histogram_mib, pixel_count, num_bins);
